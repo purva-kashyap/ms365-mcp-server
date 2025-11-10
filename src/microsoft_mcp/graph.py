@@ -1,5 +1,6 @@
 import httpx
 import time
+import sys
 from typing import Any, Iterator
 from .auth import get_token
 
@@ -19,8 +20,13 @@ def request(
     data: bytes | None = None,
     max_retries: int = 3,
 ) -> dict[str, Any] | None:
+    token = get_token(account_id)
+    print(f"[GRAPH] Getting token for account: {account_id}", file=sys.stderr)
+    print(f"[GRAPH] Token length: {len(token)}", file=sys.stderr)
+    print(f"[GRAPH] Token prefix: {token[:20]}...", file=sys.stderr)
+    
     headers = {
-        "Authorization": f"Bearer {get_token(account_id)}",
+        "Authorization": f"Bearer {token}",
     }
 
     if method == "GET":
@@ -44,14 +50,24 @@ def request(
     retry_count = 0
     while retry_count <= max_retries:
         try:
+            url = f"{BASE_URL}{path}"
+            print(f"[GRAPH] Making request: {method} {url}", file=sys.stderr)
+            print(f"[GRAPH] Headers: {headers}", file=sys.stderr)
+            print(f"[GRAPH] Params: {params}", file=sys.stderr)
+            
             response = _client.request(
                 method=method,
-                url=f"{BASE_URL}{path}",
+                url=url,
                 headers=headers,
                 params=params,
                 json=json,
                 content=data,
             )
+            
+            print(f"[GRAPH] Response status: {response.status_code}", file=sys.stderr)
+            print(f"[GRAPH] Response headers: {dict(response.headers)}", file=sys.stderr)
+            if response.status_code >= 400:
+                print(f"[GRAPH] Response body: {response.text[:500]}", file=sys.stderr)
 
             if response.status_code == 429:
                 retry_after = int(response.headers.get("Retry-After", "5"))

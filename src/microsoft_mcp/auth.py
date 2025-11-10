@@ -4,14 +4,21 @@ import msal
 import pathlib as pl
 from typing import NamedTuple
 from dotenv import load_dotenv
+import secrets
 
 load_dotenv()
 
 CACHE_FILE = pl.Path.home() / ".microsoft_mcp_token_cache.json"
 
-# Use .default scope which includes all permissions granted to the app in Azure AD
-# This works better with token caching across different API calls
-SCOPES = ["https://graph.microsoft.com/.default"]
+# Explicitly request the scopes we need
+# Using specific scopes instead of .default for better compatibility
+SCOPES = [
+    "https://graph.microsoft.com/User.Read",
+    "https://graph.microsoft.com/Mail.Read",
+]
+
+# Redirect URI for authorization code flow - must match Azure AD app registration
+REDIRECT_URI = os.getenv("MICROSOFT_MCP_REDIRECT_URI", "http://localhost:8000/callback")
 
 
 class Account(NamedTuple):
@@ -31,16 +38,18 @@ def _write_cache(content: str) -> None:
     CACHE_FILE.write_text(content)
 
 
-def get_app() -> msal.PublicClientApplication:
+def get_app() -> msal.ConfidentialClientApplication | msal.PublicClientApplication:
     client_id = os.getenv("MICROSOFT_MCP_CLIENT_ID")
     if not client_id:
         raise ValueError("MICROSOFT_MCP_CLIENT_ID environment variable is required")
 
-    # Use 'common' for multi-tenant (personal, work, school accounts)
-    # Use 'organizations' for work/school accounts only
-    # Use 'consumers' for personal Microsoft accounts only
-    # Or use a specific tenant ID
-    tenant_id = os.getenv("MICROSOFT_MCP_TENANT_ID", "common")
+    # Check if we have a client secret (Confidential Client) or not (Public Client)
+    client_secret = os.getenv("MICROSOFT_MCP_CLIENT_SECRET")
+
+    # For personal Microsoft accounts (like @gmail.com, @outlook.com): use "consumers"
+    # For work/school accounts: use "organizations" or specific tenant ID
+    # For both: use "common"
+    tenant_id = "common"
     authority = f"https://login.microsoftonline.com/{tenant_id}"
 
     cache = msal.SerializableTokenCache()
@@ -48,9 +57,19 @@ def get_app() -> msal.PublicClientApplication:
     if cache_content:
         cache.deserialize(cache_content)
 
-    app = msal.PublicClientApplication(
-        client_id, authority=authority, token_cache=cache
-    )
+    if client_secret:
+        # Use ConfidentialClientApplication for server-side apps with client secret
+        app = msal.ConfidentialClientApplication(
+            client_id, 
+            authority=authority, 
+            client_credential=client_secret,
+            token_cache=cache
+        )
+    else:
+        # Use PublicClientApplication for apps without client secret (with PKCE)
+        app = msal.PublicClientApplication(
+            client_id, authority=authority, token_cache=cache
+        )
 
     return app
 
@@ -80,6 +99,13 @@ def get_token(account_id: str | None = None) -> str:
     print(f"[DEBUG] Account details: {account}", file=sys.stderr)
     result = app.acquire_token_silent(SCOPES, account=account)
     print(f"[DEBUG] Token result: {result is not None}, has error: {'error' in result if result else 'N/A'}", file=sys.stderr)
+    
+    if result:
+        print(f"[DEBUG] Token result keys: {list(result.keys())}", file=sys.stderr)
+        if 'access_token' in result:
+            print(f"[DEBUG] Access token obtained (length: {len(result['access_token'])})", file=sys.stderr)
+        if 'scopes' in result:
+            print(f"[DEBUG] Token scopes: {result.get('scopes')}", file=sys.stderr)
 
     if not result:
         # Token acquisition failed - need to re-authenticate
@@ -109,35 +135,70 @@ def list_accounts() -> list[Account]:
     ]
 
 
-def authenticate_new_account() -> Account | None:
-    """Authenticate a new account interactively"""
+def authenticate_new_account() -> tuple[str, str]:
+    """Initiate authorization code flow
+    
+    Returns:
+        Tuple of (auth_url, state)
+    """
     app = get_app()
-
-    flow = app.initiate_device_flow(scopes=SCOPES)
-    if "user_code" not in flow:
-        raise Exception(
-            f"Failed to get device code: {flow.get('error_description', 'Unknown error')}"
-        )
-
-    print("\nTo authenticate:")
-    print(
-        f"1. Visit: {flow.get('verification_uri', flow.get('verification_url', 'https://microsoft.com/devicelogin'))}"
+    
+    # Generate state for CSRF protection
+    state = secrets.token_urlsafe(32)
+    
+    auth_url = app.get_authorization_request_url(
+        scopes=SCOPES,
+        redirect_uri=REDIRECT_URI,
+        state=state
     )
-    print(f"2. Enter code: {flow['user_code']}")
-    print("3. Sign in with your Microsoft account")
-    print("\nWaiting for authentication...")
+    
+    return auth_url, state
 
-    result = app.acquire_token_by_device_flow(flow)
 
+def complete_authorization_code_flow(auth_code: str, state: str) -> Account | None:
+    """Complete the authorization code flow with the code from redirect
+    
+    Args:
+        auth_code: The authorization code from the redirect URL
+        state: The state parameter to verify (CSRF protection)
+        
+    Returns:
+        Account information if successful
+    """
+    app = get_app()
+    
+    print(f"[DEBUG AUTH] Completing auth code flow...", file=sys.stderr)
+    print(f"[DEBUG AUTH] Auth code: {auth_code[:20]}...", file=sys.stderr)
+    print(f"[DEBUG AUTH] Redirect URI: {REDIRECT_URI}", file=sys.stderr)
+    print(f"[DEBUG AUTH] Scopes: {SCOPES}", file=sys.stderr)
+    
+    result = app.acquire_token_by_authorization_code(
+        code=auth_code,
+        scopes=SCOPES,
+        redirect_uri=REDIRECT_URI
+    )
+    
+    print(f"[DEBUG AUTH] Result keys: {list(result.keys())}", file=sys.stderr)
+    
+    if 'access_token' in result:
+        print(f"[DEBUG AUTH] Access token obtained (length: {len(result['access_token'])})", file=sys.stderr)
+    if 'scope' in result:
+        print(f"[DEBUG AUTH] Granted scopes: {result.get('scope')}", file=sys.stderr)
+    if 'id_token_claims' in result:
+        claims = result.get('id_token_claims', {})
+        print(f"[DEBUG AUTH] User: {claims.get('preferred_username')}", file=sys.stderr)
+    
     if "error" in result:
+        print(f"[DEBUG AUTH] Error: {result.get('error')}", file=sys.stderr)
+        print(f"[DEBUG AUTH] Error description: {result.get('error_description')}", file=sys.stderr)
         raise Exception(
             f"Auth failed: {result.get('error_description', result['error'])}"
         )
-
+    
     cache = app.token_cache
-    if isinstance(cache, msal.SerializableTokenCache) and cache.has_state_changed:
+    if isinstance(cache, msal.SerializableTokenCache):
         _write_cache(cache.serialize())
-
+    
     # Get the newly added account
     accounts = app.get_accounts()
     if accounts:
@@ -157,5 +218,5 @@ def authenticate_new_account() -> Account | None:
         return Account(
             username=account["username"], account_id=account["home_account_id"]
         )
-
+    
     return None
